@@ -20,10 +20,17 @@ from app.core.config import settings
 from app.core.database import SessionLocal
 from app.models.asset import Asset
 from app.models.identity import IdentityBinding, IdentityEvent
+from app.services.opensearch.wazuh_schema import (
+    ALERT_SCHEMA,
+    V4_LEGACY_SCHEMA,
+    WazuhSchema,
+)
 
 logger = logging.getLogger(__name__)
 
-ALERTS_INDEX = "wazuh-alerts-4.x-*"
+#: 告警索引通配符（Wazuh 5.0 findings；4.x 历史回查用 LEGACY_ALERTS_INDEX）
+ALERTS_INDEX = ALERT_SCHEMA.index_pattern
+LEGACY_ALERTS_INDEX = V4_LEGACY_SCHEMA.index_pattern
 AUTH_RULES = ["5715", "5760", "5763", "5501", "5502", "5503", "5551"]
 LOOKBACK_DAYS = 30  # 首次回填窗口
 
@@ -64,9 +71,10 @@ def _extract(log: str, rule_id: str) -> Tuple[Optional[str], Optional[str]]:
     return None, None
 
 
-def _os_search(body: dict) -> dict:
+def _os_search(body: dict, schema: WazuhSchema = None) -> dict:
     # 配置中心 v1（X1E-11）：从 data_source_resolver 读 opensearch
     from app.services.data_source_resolver import get_config
+    sch = schema or ALERT_SCHEMA
     cfg = get_config("opensearch")
     with httpx.Client(
         base_url=(cfg.get("endpoint") or settings.OPENSEARCH_URL).rstrip("/"),
@@ -77,20 +85,21 @@ def _os_search(body: dict) -> dict:
         verify=False,
         timeout=60,
     ) as c:
-        r = c.post(f"/{ALERTS_INDEX}/_search",
+        r = c.post(f"/{sch.index_pattern}/_search",
                    headers={"Content-Type": "application/json"}, json=body)
         r.raise_for_status()
         return r.json()
 
 
-def _fetch_auth_hits(since: dt.datetime) -> List[dict]:
+def _fetch_auth_hits(since: dt.datetime, schema: WazuhSchema = None) -> List[dict]:
     """拉取 since 之后的认证类告警原始文档。"""
+    sch = schema or ALERT_SCHEMA
     body = {
         "size": 5000,
         "query": {
             "bool": {
                 "filter": [
-                    {"terms": {"rule.id": AUTH_RULES}},
+                    {"terms": {sch.rule_id: AUTH_RULES}},
                     {"range": {"@timestamp": {"gte": since.isoformat()}}},
                 ]
             }
@@ -99,7 +108,7 @@ def _fetch_auth_hits(since: dt.datetime) -> List[dict]:
     }
     out: List[dict] = []
     try:
-        data = _os_search(body)
+        data = _os_search(body, sch)
     except Exception:
         logger.exception("身份管道 OpenSearch 查询失败")
         return out
@@ -111,7 +120,7 @@ def _fetch_auth_hits(since: dt.datetime) -> List[dict]:
             break
         body["search_after"] = last
         try:
-            page = _os_search(body).get("hits", {}).get("hits", [])
+            page = _os_search(body, sch).get("hits", {}).get("hits", [])
         except Exception:
             logger.exception("身份管道翻页失败")
             break
