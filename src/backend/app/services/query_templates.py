@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.models import Asset
 from app.models.asset_port import AssetPort
+from app.services.opensearch.wazuh_schema import ALERT_SCHEMA
 from app.models.business_system import AssetBusiness, BusinessSystem
 from app.models.vulnerability import AssetVulnerability, Vulnerability
 
@@ -302,7 +303,7 @@ def _exec_asset_recent_alerts(db: Session, p: dict) -> dict:
     buckets = {"critical": 0, "high": 0, "medium": 0, "low": 0, "total": 0}
     samples: list = []
     degraded = False
-    notes = [f"告警数据来自 OpenSearch（wazuh-alerts-*）服务端聚合计数，回溯 {days} 天。"]
+    notes = [f"告警数据来自 OpenSearch（{ALERT_SCHEMA.index_pattern}）服务端聚合计数，回溯 {days} 天。"]
     try:
         from app.services.alert_query import AlertQueryService
         svc = AlertQueryService(db)

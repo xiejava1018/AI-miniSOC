@@ -1371,7 +1371,9 @@ class NetworkConnectionBuilder:
         import httpx
         from app.core.config import settings
         from app.services.data_source_resolver import data_source_resolver
+        from app.services.opensearch.wazuh_schema import ALERT_SCHEMA
 
+        sch = ALERT_SCHEMA
         rc = data_source_resolver.resolve("opensearch", self.db)
         cfg = rc.config or {}
         client = httpx.Client(
@@ -1385,18 +1387,17 @@ class NetworkConnectionBuilder:
             "query": {
                 "bool": {
                     "filter": [
-                        {"range": {"timestamp": {
-                            "gte": f"now-{self.window_days}d"}}},
-                        {"exists": {"field": "data.dstip"}},
+                        sch.time_range(start=f"now-{self.window_days}d"),
+                        {"exists": {"field": sch.dst_ip}},
                     ],
                 },
             },
             "aggs": {
                 "by_agent": {
-                    "terms": {"field": "agent.id", "size": 50},
+                    "terms": {"field": sch.agent_id, "size": 50},
                     "aggs": {
                         "by_dst": {
-                            "terms": {"field": "data.dstip", "size": 50},
+                            "terms": {"field": sch.dst_ip, "size": 50},
                         },
                     },
                 },
@@ -1404,7 +1405,7 @@ class NetworkConnectionBuilder:
         }
         try:
             resp = client.post(
-                "/wazuh-alerts-*/_search",
+                f"/{sch.index_pattern}/_search",
                 headers={"Content-Type": "application/json"},
                 json=body,
             )

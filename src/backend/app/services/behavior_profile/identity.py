@@ -3,13 +3,22 @@
 方案 §4.1 Phase 0。抽取规则（CLAUDE.md §1.3）：
   5715 sshd 认证成功 / 5760 sshd 认证失败 / 5763 暴力破解
   5501 PAM 会话开始 / 5502 PAM 会话结束 / 5503 PAM 登录失败 / 5551 多次失败
-用户名从 full_log 正则提取（"Accepted publickey for xiejava from 192.168.0.8"）。
-每日增量（watermark），es doc id 幂等 upsert。
+每日增量，es doc id 幂等 upsert。
+
+抽取方式按索引世代不同（统一在 wazuh_schema 层实现）：
+
+* **5.0** ``wazuh-findings-v5-*``：规则号在 5.0 里是 UUID，不能再按 5715 等数字
+  规则号筛；改用 ECS 结构化字段——``event.dataset=system-auth`` +
+  ``event.action``（logged-in / logged-out / authentication-failure）+
+  ``user.name`` + ``source.ip``，不靠正则。
+* **4.x / legacy**：按数字规则号 ``terms`` + ``full_log``/``event.original`` 正则。
+
+默认两个来源都跑（5.0 为主，legacy 兜住迁移前的历史窗口），按
+(es_index, es_doc_id) 幂等去重。
 """
 
 import datetime as dt
 import logging
-import re
 import threading
 from typing import List, Optional, Tuple
 
@@ -21,60 +30,49 @@ from app.core.database import SessionLocal
 from app.models.asset import Asset
 from app.models.identity import IdentityBinding, IdentityEvent
 from app.services.opensearch.wazuh_schema import (
-    ALERT_SCHEMA,
+    default_alert_schema,
     V4_LEGACY_SCHEMA,
+    V4_SCHEMA,
     WazuhSchema,
 )
 
 logger = logging.getLogger(__name__)
 
 #: 告警索引通配符（Wazuh 5.0 findings；4.x 历史回查用 LEGACY_ALERTS_INDEX）
-ALERTS_INDEX = ALERT_SCHEMA.index_pattern
+ALERTS_INDEX = default_alert_schema().index_pattern
 LEGACY_ALERTS_INDEX = V4_LEGACY_SCHEMA.index_pattern
 AUTH_RULES = ["5715", "5760", "5763", "5501", "5502", "5503", "5551"]
 LOOKBACK_DAYS = 30  # 首次回填窗口
 
-# full_log 正则：sshd "Accepted publickey for USER from IP" / "Failed password for USER from IP"
-_RE_SSH = re.compile(
-    r"(?:Accepted|Failed)\s+\S+\s+for\s+(?:invalid user\s+)?(\S+)\s+from\s+(\d{1,3}(?:\.\d{1,3}){3})",
-    re.IGNORECASE,
-)
-_RE_PAM_OPEN = re.compile(r"session opened for user\s*\(?([a-zA-Z0-9_.-]+)\$?\)?")
-_RE_PAM_FAIL = re.compile(r"authentication failure.*?user=(\S+)")
+#: 默认抽取来源：5.0 findings 为主，legacy 兜住迁移前的历史窗口
+DEFAULT_SCHEMAS = (default_alert_schema(), V4_LEGACY_SCHEMA)
 
 
 def _rule_event_type(rule_id: str, log: str) -> Tuple[str, bool]:
-    if rule_id in ("5715",):
-        return "auth_success", True
-    if rule_id in ("5760", "5763", "5503", "5551"):
-        return "auth_failed", False
-    if rule_id == "5501":
-        return "session_open", True
-    if rule_id == "5502":
-        return "session_close", False
-    if "Failed" in log or "failure" in log:
-        return "auth_failed", False
-    return "auth_success", True
+    """4.x 数字规则号 → (event_type, success)（兼容既有调用/测试）。"""
+    return V4_SCHEMA._legacy_rule_event_type(rule_id, log)
 
 
 def _extract(log: str, rule_id: str) -> Tuple[Optional[str], Optional[str]]:
-    """从 full_log 提取 (account, src_ip)。"""
-    m = _RE_SSH.search(log or "")
-    if m:
-        return m.group(1)[:64], m.group(2)
-    m = _RE_PAM_OPEN.search(log or "")
-    if m:
-        return m.group(1)[:64], None
-    m = _RE_PAM_FAIL.search(log or "")
-    if m:
-        return m.group(1)[:64], None
-    return None, None
+    """从 4.x 的 full_log 提取 (account, src_ip)（正则路径，兼容既有调用/测试）。"""
+    account, src_ip = V4_SCHEMA._regex_extract(log)
+    return (account[:64] if account else None), src_ip
+
+
+def _schema_for_hit(hit: dict) -> WazuhSchema:
+    """按 hit 所在索引名选 schema（_fetch_auth_hits 已带 _index）。"""
+    from app.services.opensearch.wazuh_schema import alert_schema_for_index
+
+    try:
+        return alert_schema_for_index(hit.get("_index") or "")
+    except ValueError:
+        return default_alert_schema()
 
 
 def _os_search(body: dict, schema: WazuhSchema = None) -> dict:
     # 配置中心 v1（X1E-11）：从 data_source_resolver 读 opensearch
     from app.services.data_source_resolver import get_config
-    sch = schema or ALERT_SCHEMA
+    sch = schema or default_alert_schema()
     cfg = get_config("opensearch")
     with httpx.Client(
         base_url=(cfg.get("endpoint") or settings.OPENSEARCH_URL).rstrip("/"),
@@ -93,13 +91,13 @@ def _os_search(body: dict, schema: WazuhSchema = None) -> dict:
 
 def _fetch_auth_hits(since: dt.datetime, schema: WazuhSchema = None) -> List[dict]:
     """拉取 since 之后的认证类告警原始文档。"""
-    sch = schema or ALERT_SCHEMA
+    sch = schema or default_alert_schema()
     body = {
         "size": 5000,
         "query": {
             "bool": {
                 "filter": [
-                    {"terms": {sch.rule_id: AUTH_RULES}},
+                    sch.auth_filter(AUTH_RULES),
                     {"range": {"@timestamp": {"gte": since.isoformat()}}},
                 ]
             }
@@ -130,8 +128,15 @@ def _fetch_auth_hits(since: dt.datetime, schema: WazuhSchema = None) -> List[dic
     return out
 
 
-def run_extraction(db: Session, since: Optional[dt.datetime] = None) -> dict:
+def run_extraction(
+    db: Session,
+    since: Optional[dt.datetime] = None,
+    schema: Optional[WazuhSchema] = None,
+) -> dict:
     """抽取 since 之后的认证事件并落库（幂等）。
+
+    ``schema=None`` 时按 :data:`DEFAULT_SCHEMAS` 依次抽取（5.0 + legacy）并合并统计；
+    传入单个 schema 时只抽该来源。
 
     性能约束：psycopg2 单语句 32767 绑定参数上限（gkpj）——
     预加载已有文档 id 集合、关闭 autoflush、每 BATCH 条显式 commit。
@@ -140,7 +145,10 @@ def run_extraction(db: Session, since: Optional[dt.datetime] = None) -> dict:
 
     if since is None:
         since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=LOOKBACK_DAYS)
-    hits = _fetch_auth_hits(since)
+    schemas = (schema,) if schema is not None else DEFAULT_SCHEMAS
+    hits = []
+    for sch in schemas:
+        hits.extend(_fetch_auth_hits(since, schema=sch))
     stats = {"hits": len(hits), "events": 0, "bindings": 0, "skipped": 0}
 
     existing = {
@@ -166,20 +174,22 @@ def run_extraction(db: Session, since: Optional[dt.datetime] = None) -> dict:
         src = hit.get("_source", {})
         if (hit.get("_index", ""), hit.get("_id", "")) in existing:
             continue
-        rule_id = str((src.get("rule") or {}).get("id", ""))
-        log = src.get("full_log") or ""
-        agent_ip = ((src.get("agent") or {}).get("ip")) or None
-        ts_raw = src.get("@timestamp")
+        # 5.0 findings 与 4.x/legacy 结构不同：先归一到统一结构，再按世代抽取认证语义
+        norm = _schema_for_hit(hit).extract(src)
+        agent_ip = (norm.get("agent") or {}).get("ip") or None
+        ts_raw = norm.get("timestamp")
         try:
             ts = dt.datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
         except Exception:
             continue
 
-        account, srcip = _extract(log, rule_id)
-        if not account and not srcip:
+        auth = _schema_for_hit(hit).auth_extract(src, AUTH_RULES)
+        if not auth:
             stats["skipped"] += 1
             continue
-        event_type, success = _rule_event_type(rule_id, log)
+        rule_id = auth["rule_id"]
+        account, srcip = auth["account"], auth["src_ip"]
+        event_type, success = auth["event_type"], auth["success"]
 
         db.add(IdentityEvent(
             es_index=hit.get("_index", "")[:64],

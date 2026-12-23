@@ -96,6 +96,9 @@ class Settings(BaseSettings):
     OPENSEARCH_URL: str = "https://192.168.0.40:9200"
     OPENSEARCH_USER: str = "admin"
     OPENSEARCH_PASSWORD: str = ""
+    # Wazuh 告警索引通配符。留空 = Wazuh 5.0（wazuh-findings-v5-*）；
+    # 仍跑 4.x 的环境填 "wazuh-alerts-4.x-*"，回查历史填 "wazuh-legacy-4x-alerts-*"
+    WAZUH_ALERT_INDEX: Optional[str] = None
 
     # Webhook配置
     WAZUH_WEBHOOK_KEY: str = "change-this-in-production"

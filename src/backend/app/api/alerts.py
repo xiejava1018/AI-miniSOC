@@ -12,6 +12,7 @@ from app.core.permissions import require_role
 from app.models.user import User
 from app.services.alert_query import AlertQueryService
 from app.services.alert_sla import AlertSlaService
+from app.services.opensearch.wazuh_schema import alert_schema_for_source
 
 router = APIRouter()
 
@@ -26,9 +27,21 @@ async def list_alerts(
     hours: Optional[int] = 24,
     sort_by: Optional[str] = Query(None, description="排序字段: timestamp, level"),
     sort_order: Optional[str] = Query(None, regex="^(asc|desc)$", description="排序方向: asc, desc"),
+    source: Optional[str] = Query(
+        None, regex="^(v5|legacy|v4)$",
+        description="告警来源: v5=Wazuh 5.0 findings(默认), legacy=4.x 历史只读告警, v4=旧 4.x 索引"),
     db: Session = Depends(get_db)
 ):
-    """获取 Wazuh 告警列表"""
+    """获取 Wazuh 告警列表
+
+    Wazuh 5.0 适配：``level`` 既可以是 4.x 语义的数字（level≥N，如 10），也可以是
+    5.0 档位字符串。返回项的 ``rule.level`` 恒为 4.x 等价数字，``rule.level_string``
+    是 5.0 原始档位。``source=legacy`` 可回查迁移前的历史告警。
+    """
+    try:
+        schema = alert_schema_for_source(source)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     try:
         alert_service = AlertQueryService(db)
 
@@ -44,6 +57,7 @@ async def list_alerts(
             agent_id=agent_id,
             start_time=start_time,
             end_time=end_time,
+            schema=schema,
         )
         total_count = result.get("total", 0) if isinstance(result, dict) else len(result)
 
@@ -54,7 +68,8 @@ async def list_alerts(
                 offset=skip,
                 limit=limit,
                 sort_by=sort_by,
-                sort_order=sort_order
+                sort_order=sort_order,
+                schema=schema,
             )
             alerts = result_data.get("items", []) if isinstance(result_data, dict) else result_data
         else:
@@ -66,7 +81,8 @@ async def list_alerts(
                 start_time=start_time,
                 end_time=end_time,
                 sort_by=sort_by,
-                sort_order=sort_order
+                sort_order=sort_order,
+                schema=schema,
             )
             alerts = result_data.get("items", []) if isinstance(result_data, dict) else result_data
 
@@ -254,15 +270,24 @@ async def sync_attack_mappings(
 
 
 @router.get("/{alert_id}")
-async def get_alert(alert_id: str, db: Session = Depends(get_db)):
+async def get_alert(
+    alert_id: str,
+    source: Optional[str] = Query(
+        None, regex="^(v5|legacy|v4)$", description="告警来源，同列表端点"),
+    db: Session = Depends(get_db),
+):
     """获取告警详情"""
     try:
+        schema = alert_schema_for_source(source)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    try:
         alert_service = AlertQueryService(db)
-        alert = alert_service.get_alert_by_id(alert_id)
+        alert = alert_service.get_alert_by_id(alert_id, schema=schema)
 
         return {
             "id": alert.get("_id"),
-            "timestamp": alert.get("@timestamp"),
+            "timestamp": alert.get("timestamp"),
             "rule": alert.get("rule", {}),
             "agent": alert.get("agent", {}),
             "location": alert.get("location"),

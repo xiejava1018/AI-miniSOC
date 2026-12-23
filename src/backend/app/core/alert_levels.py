@@ -20,8 +20,14 @@ Wazuh 5.0 的 ``wazuh.rule.level`` 不再是 0-15 数字，而是**档位字符�
 新增档位字符串口径的等价常量，两套口径通过
 :func:`level_to_severity` / :func:`severity_rank` 互相转换。
 
-数字 → 档位换算（实测 192.168.0.40 legacy 索引配对聚合得出）：
-  0-3 → informational / 4-7 → low / 8-11 → medium / 12-14 → high / 15 → critical
+数字 → 档位换算（实测 192.168.0.40 legacy 索引：``wazuh.rule.level`` 与
+``legacy.alert.rule.level`` 配对聚合，2026-12-23）：
+  informational ← {3} / low ← {4,5,6} / medium ← {7,8,9} /
+  high ← {10,11,12,13} / critical ← {15}
+即 0-3 informational / 4-6 low / 7-9 medium / 10-13 high / 14-15 critical。
+（14 在现网数据里未出现，按「15 已是 critical」归入 critical，待 owner 确认。）
+
+⚠️ 换算**有损**：4.x 的 10/11 与 12/13 在 5.0 同属 high 档，无法再区分。
 """
 
 from typing import Optional
@@ -57,13 +63,18 @@ LEVEL_STRING_TO_SEVERITY = {
     "critical": "critical",
 }
 
-#: 5.0 档位字符串 → 4.x 数字体系下界（用于把旧「level≥N」查询翻译成档位 terms）
+#: 5.0 档位字符串 → 4.x 数字等级区间（闭区间，见模块头部的实测配对）
+LEVEL_STRING_NUMERIC_RANGE = {
+    "informational": (0, 3),
+    "low": (4, 6),
+    "medium": (7, 9),
+    "high": (10, 13),
+    "critical": (14, 15),
+}
+
+#: 档位 → 4.x 数字区间下界（档位在数字体系里的「代表值」）
 LEVEL_STRING_MIN_NUMERIC = {
-    "informational": 0,
-    "low": 4,
-    "medium": 8,
-    "high": 12,
-    "critical": 15,
+    k: v[0] for k, v in LEVEL_STRING_NUMERIC_RANGE.items()
 }
 
 
@@ -133,15 +144,41 @@ def numeric_level_to_string(level) -> Optional[str]:
         return None
     if lv < 0:
         return None
-    if lv <= 3:
-        return "informational"
-    if lv <= 7:
-        return "low"
-    if lv <= 11:
-        return "medium"
-    if lv <= 14:
-        return "high"
+    if lv > 15:
+        return None
+    for name, (lo, hi) in LEVEL_STRING_NUMERIC_RANGE.items():
+        if lv <= hi:
+            return name
     return "critical"
+
+
+def levels_for_min_numeric(min_level: int) -> tuple:
+    """把 4.x 的「level ≥ N」翻译成 5.0 档位字符串集合。
+
+    取**与 [N, 15] 有交集**的全部档位（超集）：换算有损时宁可多召回，
+    不能漏报。例：N=12 → ('high', 'critical')，因为 12/13 落在 high 档。
+
+    >>> levels_for_min_numeric(12)
+    ('high', 'critical')
+    >>> levels_for_min_numeric(15)
+    ('critical',)
+    """
+    return tuple(
+        name for name in LEVEL_STRING_ORDER
+        if LEVEL_STRING_NUMERIC_RANGE[name][1] >= min_level
+    )
+
+
+def levels_at_or_above(level: str) -> tuple:
+    """返回「严重度 ≥ level」的全部档位字符串（含 level 本身）。
+
+    >>> levels_at_or_above('high')
+    ('high', 'critical')
+    """
+    s = (level or "").strip().lower()
+    if s not in LEVEL_STRING_ORDER:
+        return ()
+    return LEVEL_STRING_ORDER[LEVEL_STRING_ORDER.index(s):]
 
 
 def string_level_to_min_numeric(level: str) -> Optional[int]:

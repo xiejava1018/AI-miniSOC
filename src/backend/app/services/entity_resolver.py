@@ -274,6 +274,9 @@ def alert_alignment_report(db: Session, *, days: int = 7) -> Dict[str, Any]:
     from app.core.config import settings
     from app.services.data_source_resolver import data_source_resolver
 
+    from app.services.opensearch.wazuh_schema import ALERT_SCHEMA
+
+    sch = ALERT_SCHEMA
     rc = data_source_resolver.resolve("opensearch", db)
     cfg = rc.config or {}
     client = httpx.Client(
@@ -285,16 +288,16 @@ def alert_alignment_report(db: Session, *, days: int = 7) -> Dict[str, Any]:
     body = {
         "size": 0,
         "query": {"bool": {"filter": [
-            {"range": {"timestamp": {"gte": f"now-{days}d"}}},
-            {"exists": {"field": "agent.ip"}},
+            sch.time_range(start=f"now-{days}d"),
+            {"exists": {"field": sch.agent_ip}},
         ]}},
         "aggs": {"by_agent_ip": {
-            "terms": {"field": "agent.ip", "size": 100},
+            "terms": {"field": sch.agent_ip, "size": 100},
         }},
     }
     try:
         resp = client.post(
-            "/wazuh-alerts-*/_search",
+            f"/{sch.index_pattern}/_search",
             headers={"Content-Type": "application/json"}, json=body,
         )
         resp.raise_for_status()
