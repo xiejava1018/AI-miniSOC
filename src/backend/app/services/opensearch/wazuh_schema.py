@@ -546,6 +546,43 @@ V5_EVENTS_SCHEMA = _schema("5.0-events", "wazuh-events-v5-*", ecs_layout=True)
 V5_STATES_VULN_SCHEMA = _schema("5.0-states-vuln", "wazuh-states-vulnerabilities-*", ecs_layout=True)
 
 # ─────────────────────────────────────────────────────────────────
+# 5.0 states 索引（inventory / sca / fim）
+#
+# Wazuh 5.0 把 manager API 的 /syscollector/*、/syscheck/*、/sca/* 全部移除
+# （管理员账号实测 404），这些数据只存在索引器的 states 索引里。
+# 2026-12-27 实测 .40：全部 7 个 states 索引的 agent 字段都在 wazuh.agent.id /
+# wazuh.agent.name（旧 agent.id 0 条）；没有 @timestamp，时间字段是 state.modified_at。
+#
+# 一个 agent 在各索引的文档量（实测最大值，决定是否需要分页）：
+#   packages 3322 / ports 321 / processes 606 / hardware 1 / system 1 / networks 18
+#   sca 279 / fim 7777
+# ─────────────────────────────────────────────────────────────────
+
+#: 5.0 syscollector 清单（packages / ports / processes / hardware / system / networks）
+V5_INVENTORY_SCHEMA = _schema("5.0-inventory", "wazuh-states-inventory-*", ecs_layout=True)
+
+#: 5.0 SCA 基线检查（**每条文档是一个 check**，不是按 policy 汇总）
+V5_SCA_SCHEMA = _schema("5.0-sca", "wazuh-states-sca-*", ecs_layout=True)
+
+#: 5.0 FIM 文件完整性（当前状态快照）
+V5_FIM_SCHEMA = _schema("5.0-fim", "wazuh-states-fim-*", ecs_layout=True)
+
+#: 各 syscollector 清单的索引通配符（共用的 agent 字段路径见上面的 schema）
+INVENTORY_INDEX: Dict[str, str] = {
+    "packages": "wazuh-states-inventory-packages-*",
+    "ports": "wazuh-states-inventory-ports-*",
+    "processes": "wazuh-states-inventory-processes-*",
+    "hardware": "wazuh-states-inventory-hardware-*",
+    "system": "wazuh-states-inventory-system-*",
+    "networks": "wazuh-states-inventory-networks-*",
+}
+
+#: 5.0 的 SCA check.result 取值（实测，首字母大写；4.x 的 API 返回的是小写 pass/fail）
+SCA_RESULT_PASSED = "Passed"
+SCA_RESULT_FAILED = "Failed"
+SCA_RESULT_NOT_APPLICABLE = "Not applicable"
+
+# ─────────────────────────────────────────────────────────────────
 # 默认选择
 # ─────────────────────────────────────────────────────────────────
 

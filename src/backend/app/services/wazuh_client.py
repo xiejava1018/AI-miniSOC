@@ -17,8 +17,26 @@ import httpx
 
 from app.core.config import settings
 from app.core.http_retry import RetryConfig, http_retry, RetryStats
+from app.services.opensearch.wazuh_schema import INVENTORY_INDEX, V5_INVENTORY_SCHEMA
 
 logger = logging.getLogger(__name__)
+
+#: 单次 _search 的 size 上限。索引默认 max_result_window=10000；实测单 agent 在
+#: inventory 各索引的文档量最大 3322（packages），5000 足够且留了余量。
+_OS_MAX_SIZE = 5000
+
+
+def _ecs_value(v):
+    """把 5.0 ECS 字段压成 4.x API 的标量形状。
+
+    实测 .40（2026-12-27）：states 索引里的 ip 类字段是**数组**（source.ip =
+    ["0.0.0.0"]），而 4.x 的 manager API 返回字符串。下游（资产摘要拼 key、
+    前端展示、端口合并）都按字符串用，直接透传会显示成 "['0.0.0.0']"。
+    多元素时取第一个——端口/地址字段在实测数据里都是单元素。
+    """
+    if isinstance(v, list):
+        return v[0] if v else None
+    return v
 
 
 class WazuhClient:
@@ -69,6 +87,8 @@ class WazuhClient:
         self.use_mock_data = use_mock_data
         self._token: Optional[str] = None
         self._client = httpx.Client(verify=False)  # Wazuh 使用自签名证书
+        # Wazuh 5.0：部分数据改查索引器，客户端懒加载（连接参数见 _os_search）
+        self._os_client: Optional[httpx.Client] = None
         # P3-T1：HTTP 重试配置
         self._retry_stats = RetryStats()
         self._retry_config = retry_config or RetryConfig.default()
@@ -179,8 +199,28 @@ class WazuhClient:
                 if agent.get("id") == agent_id:
                     return agent
             return {}
-        data = self._request("GET", f"/agents/{agent_id}")
-        return data.get("data", {})
+        # Wazuh 5.0：GET /agents/{agent_id} 已移除（管理员账号实测 404）。
+        # 改用列表端点按 id 过滤：GET /agents?agents_list=<id>（实测 2026-12-27）。
+        data = self._request("GET", "/agents", params={"agents_list": agent_id})
+        payload = data.get("data", {}) or {}
+        items = payload.get("affected_items") or []
+        if items:
+            return items[0]
+        # 5.0 的陷阱：agent 不存在时返回 HTTP 200 + 空 affected_items，
+        # 错误只在 failed_items 里（code 1701 "Agent does not exist"）。
+        # 这里必须抛异常而不是返回 {}：调用方（wazuh_agent_sync.sync_single_agent /
+        # asset_sync.sync_single_asset）靠异常走失败上报分支，返回 {} 会让
+        # 空数据一路流到资产转换，变成静默失败。
+        failed = payload.get("failed_items") or []
+        detail = ""
+        if failed:
+            err = failed[0].get("error") or {}
+            # 注意优先级：.strip() 必须作用在格式化后的字符串上，不能写在 % 的元组后面
+            detail = ("%s %s" % (err.get("code", ""), err.get("message", ""))).strip()
+        raise WazuhNotFoundError(
+            f"Wazuh agent {agent_id} 不存在或不可访问"
+            + (f"（Wazuh: {detail}）" if detail else "")
+        )
 
     def get_vulnerabilities(
         self,
@@ -206,6 +246,23 @@ class WazuhClient:
             "真实 CVE 同步请使用 OpenSearchSCAPSyncService（services/opensearch_scap_sync.py）"
         )
 
+    # ---- 以下 4 个方法在 Wazuh 5.0 上已不可用，且 app/ 内没有调用方 ----
+    #
+    # 5.0 移除了 manager API 的 /alerts/alerts、/agents/{id}/alerts/summary、
+    # /syscheck/{id}（管理员账号实测 404），数据只在索引器：
+    #   告警 -> wazuh-findings-v5-*   请改用 AlertQueryService（已完成 5.0 适配）
+    #   FIM  -> wazuh-states-fim-*   字段见 wazuh_schema.V5_FIM_SCHEMA
+    #
+    # 2026-12-27 盘点：这几个方法在 app/ 下零调用（告警类调用方用的都是
+    # AlertQueryService）。与其对无人调用的方法重建一套索引器查询（没有真实
+    # 调用方可验证），不如让它明确报错——静默 404 或返回空列表会掩盖问题。
+
+    def _removed_in_v5(self, method: str, replacement: str) -> "WazuhClientError":
+        return WazuhEndpointRemovedError(
+            f"WazuhClient.{method}() 在 Wazuh 5.0 上不可用：对应的 manager API 端点已被移除。"
+            f"请改用 {replacement}。"
+        )
+
     def get_alerts(
         self,
         offset: int = 0,
@@ -213,24 +270,14 @@ class WazuhClient:
         sort: str = "-timestamp",
         search: Dict[str, Any] = None
     ) -> List[Dict[str, Any]]:
-        """获取告警列表"""
-        params = {
-            "offset": offset,
-            "limit": limit,
-            "sort": sort
-        }
-
-        if search:
-            for key, value in search.items():
-                params[f"search_{key}"] = value
-
-        data = self._request("GET", "/alerts/alerts", params=params)
-        return data.get("data", {}).get("items", [])
+        """获取告警列表（**Wazuh 5.0 已不可用**，见上方说明）"""
+        if self.use_mock_data:
+            return []
+        raise self._removed_in_v5("get_alerts", "AlertQueryService.get_alerts()")
 
     def get_alert(self, alert_id: str) -> Dict[str, Any]:
-        """获取单个告警详情"""
-        data = self._request("GET", f"/alerts/alerts/{alert_id}")
-        return data.get("data", {})
+        """获取单个告警详情（**Wazuh 5.0 已不可用**，见上方说明）"""
+        raise self._removed_in_v5("get_alert", "AlertQueryService.get_alert_by_id()")
 
     def get_alerts_by_agent(
         self,
@@ -238,14 +285,11 @@ class WazuhClient:
         offset: int = 0,
         limit: int = 50
     ) -> List[Dict[str, Any]]:
-        """获取指定 agent 的告警"""
-        params = {
-            "offset": offset,
-            "limit": limit,
-            "sort": "-timestamp"
-        }
-        data = self._request("GET", f"/agents/{agent_id}/alerts/summary", params=params)
-        return data.get("data", {}).get("items", [])
+        """获取指定 agent 的告警（**Wazuh 5.0 已不可用**，见上方说明）"""
+        raise self._removed_in_v5(
+            "get_alerts_by_agent",
+            "AlertQueryService.get_alerts(agent_id=...) 或 get_alert_statistics(agent_id=...)",
+        )
 
     def get_syscheck(
         self,
@@ -253,55 +297,173 @@ class WazuhClient:
         offset: int = 0,
         limit: int = 50
     ) -> List[Dict[str, Any]]:
-        """获取 FIM (文件完整性监控) 事件"""
-        params = {
-            "offset": offset,
-            "limit": limit,
-            "sort": "-timestamp"
-        }
-        data = self._request("GET", f"/syscheck/{agent_id}", params=params)
-        return data.get("data", {}).get("items", [])
+        """获取 FIM (文件完整性监控) 事件（**Wazuh 5.0 已不可用**，见上方说明）"""
+        raise self._removed_in_v5("get_syscheck", "索引器 wazuh-states-fim-*（字段见 wazuh_schema.V5_FIM_SCHEMA）")
 
     # ---- OH-6.6（OH-3.9/端点行为图数据源扩展，2026-10-07） ----
+    # Wazuh 5.0 适配（2026-12-27）：manager API 的 /syscollector/{id}/* 已移除
+    # （管理员账号实测 404），改查索引器 wazuh-states-inventory-*。
+    # 索引名与字段路径取自 wazuh_schema；返回结构保持不变，调用方无需改动。
+
+    def _os_search(self, index_pattern: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        """查索引器（OpenSearch）。连接参数与 AlertQueryService 同源：配置中心的 opensearch。"""
+        from app.services.data_source_resolver import get_config
+
+        cfg = get_config("opensearch") or {}
+        endpoint = (cfg.get("endpoint") or settings.OPENSEARCH_URL).rstrip("/")
+        auth = (
+            cfg.get("username") or settings.OPENSEARCH_USER,
+            cfg.get("password") or settings.OPENSEARCH_PASSWORD,
+        )
+        if not self._os_client:
+            self._os_client = httpx.Client(
+                base_url=endpoint, auth=auth, verify=False, timeout=30.0,
+            )
+        try:
+            resp = self._os_client.post(
+                f"/{index_pattern}/_search",
+                headers={"Content-Type": "application/json"}, json=body,
+            )
+            if resp.status_code == 403:
+                raise WazuhIndexerForbiddenError(
+                    f"索引器拒绝访问 {index_pattern}（403）：索引器账号缺少该索引的读权限。"
+                    f"Wazuh 5.0 的 inventory/sca/fim 索引需要单独授权。"
+                )
+            resp.raise_for_status()
+            return resp.json()
+        except httpx.HTTPError as e:
+            raise WazuhNetworkError(f"索引器不可达: {e}") from e
 
     def get_processes(
         self, agent_id: str, limit: int = 500
     ) -> List[Dict[str, Any]]:
         """syscollector 进程清单（端点行为图 creates 边数据源）。
 
-        实测注（2026-10-07）：本环境部分 agent 的 syscollector 存在“毒记录”
-        ——含该记录的任何分页窗都 400。调用方须按 agent 捕获异常降级。
+        Wazuh 5.0：改查索引器 wazuh-states-inventory-processes-*。
+        返回项保持 4.x 的键名（name / pid / ppid / cmd / euser …），调用方按
+        ``p.get("name")`` / ``p.get("euser")`` 聚合无需改动。
+
+        ⚠️ ``euser`` 在 5.0 上恒为 None（索引无此字段，见下方注释）。
+
+        实测注（2026-10-07，4.x）：部分 agent 的 syscollector 存在“毒记录”——
+        含该记录的任何分页窗都 400。调用方须按 agent 捕获异常降级。
+        5.0 走索引器后不再有这个问题（单 agent 实测最大 606 条，不分页）。
         """
-        data = self._request(
-            "GET", f"/syscollector/{agent_id}/processes",
-            params={"limit": limit, "offset": 0},
-        )
-        return data.get("data", {}).get("affected_items", [])
+        index = INVENTORY_INDEX["processes"]
+        body = {
+            "size": min(max(limit, 0), _OS_MAX_SIZE),
+            "query": {"term": {V5_INVENTORY_SCHEMA.agent_id: agent_id}},
+            "sort": [{"process.name": {"order": "asc", "unmapped_type": "keyword"}}],
+            "_source": ["process.name", "process.pid", "process.parent.pid",
+                        "process.command_line", "process.state", "process.start"],
+        }
+        data = self._os_search(index, body)
+        out = []
+        for hit in data.get("hits", {}).get("hits", []):
+            pr = (hit.get("_source") or {}).get("process") or {}
+            out.append({
+                "name": pr.get("name"),
+                "pid": pr.get("pid"),
+                "ppid": (pr.get("parent") or {}).get("pid"),
+                "cmd": pr.get("command_line"),
+                "state": pr.get("state"),
+                "start": pr.get("start"),
+                # 5.0 的 states 索引没有 euser / ruser 字段（实测 processes 索引只有
+                # name / pid / parent.pid / command_line / state / start / utime / stime）。
+                # 影响：端点行为图（graph/builders.py EndpointProcessBuilder）的进程节点
+                # 属性 ``eusers`` 在 5.0 上恒为空列表——「主机→进程」边和 pid_count
+                # 不受影响。这是索引数据的真实限制，不是 bug；要恢复 eusers 需在
+                # agent 侧把有效用户写进 syscollector，目前 5.0 不采集。
+                "euser": None,
+            })
+        return out
 
     def get_ports(
         self, agent_id: str, limit: int = 500
     ) -> List[Dict[str, Any]]:
-        """syscollector 监听端口清单（本地监听，非外联连接）。"""
-        data = self._request(
-            "GET", f"/syscollector/{agent_id}/ports",
-            params={"limit": limit, "offset": 0},
-        )
-        return data.get("data", {}).get("affected_items", [])
+        """syscollector 监听端口清单（本地监听，非外联连接）。
+
+        Wazuh 5.0：改查索引器 wazuh-states-inventory-ports-*。索引里的
+        interface.state 不只有 listening（实测还有 established / close_wait /
+        time_wait 等外联状态），这里只取 listening，与 4.x 端点语义一致。
+        注意：资产详情页的端口数据走的是 WazuhInventoryService.get_ports()
+        （它本来就直查索引器），本方法当前在 app/ 内无调用方。
+        """
+        index = INVENTORY_INDEX["ports"]
+        body = {
+            "size": min(max(limit, 0), _OS_MAX_SIZE),
+            "query": {"bool": {"filter": [
+                {"term": {V5_INVENTORY_SCHEMA.agent_id: agent_id}},
+                {"term": {"interface.state": "listening"}},
+            ]}},
+            "sort": [{"source.port": {"order": "asc", "unmapped_type": "long"}}],
+            "_source": ["source.ip", "source.port", "network.transport",
+                        "interface.state", "process.name", "process.pid",
+                        "destination.ip", "destination.port"],
+        }
+        data = self._os_search(index, body)
+        out = []
+        for hit in data.get("hits", {}).get("hits", []):
+            src = hit.get("_source") or {}
+            out.append({
+                "local_ip": _ecs_value((src.get("source") or {}).get("ip")),
+                "local_port": (src.get("source") or {}).get("port"),
+                "remote_ip": _ecs_value((src.get("destination") or {}).get("ip")),
+                "remote_port": (src.get("destination") or {}).get("port"),
+                "protocol": (src.get("network") or {}).get("transport"),
+                "state": (src.get("interface") or {}).get("state"),
+                "proc_name": (src.get("process") or {}).get("name"),
+                "pid": (src.get("process") or {}).get("pid"),
+            })
+        return out
 
     def get_agent_sysinfo(self, agent_id: str) -> Dict[str, Any]:
-        """获取 agent 的系统信息（硬件、操作系统等）"""
+        """获取 agent 的系统信息（硬件 + 操作系统）。
+
+        Wazuh 5.0：/syscollector/{id}/hardware 已移除，改查索引器的
+        hardware 与 system 两个索引（各 1 条/agent，实测）。返回结构尽量贴近
+        4.x API：{cpu, ram, os, hostname, architecture, ...}，缺失的键为 None。
+        """
         try:
-            # 获取硬件信息
-            data = self._request("GET", f"/syscollector/{agent_id}/hardware")
-            return data.get("data", {})
-        except Exception as e:
-            logger = __import__("logging").getLogger(__name__)
+            aid = V5_INVENTORY_SCHEMA.agent_id
+            hw = self._os_search(INVENTORY_INDEX["hardware"], {
+                "size": 1, "query": {"term": {aid: agent_id}},
+                "_source": ["host.cpu.cores", "host.cpu.name", "host.cpu.speed",
+                            "host.memory.total", "host.memory.free", "host.serial_number",
+                            "state.modified_at"],
+            })
+            sy = self._os_search(INVENTORY_INDEX["system"], {
+                "size": 1, "query": {"term": {aid: agent_id}},
+                "_source": ["host.hostname", "host.architecture", "host.os.name",
+                            "host.os.platform", "host.os.type", "host.os.version", "host.os.full"],
+            })
+            h = ((hw.get("hits", {}).get("hits") or [{}])[0].get("_source") or {}).get("host") or {}
+            y = ((sy.get("hits", {}).get("hits") or [{}])[0].get("_source") or {}).get("host") or {}
+            cpu, mem, os_ = h.get("cpu") or {}, h.get("memory") or {}, y.get("os") or {}
+            return {
+                "agent_id": agent_id,
+                "hostname": y.get("hostname"),
+                "architecture": y.get("architecture"),
+                "cpu": {"cores": cpu.get("cores"), "name": cpu.get("name"), "speed": cpu.get("speed")},
+                "ram": {"total": mem.get("total"), "free": mem.get("free")},
+                "os": {"name": os_.get("name"), "platform": os_.get("platform"),
+                       "type": os_.get("type"), "version": os_.get("version"), "full": os_.get("full")},
+                "serial_number": h.get("serial_number"),
+                "scan_time": ((hw.get("hits", {}).get("hits") or [{}])[0].get("_source") or {})
+                             .get("state", {}).get("modified_at"),
+            }
+        except WazuhClientError:
+            raise
+        except Exception as e:  # 保持 4.x 的行为：sysinfo 失败不阻断调用方
             logger.error(f"Failed to get sysinfo for agent {agent_id}: {e}")
             return {}
 
     def close(self):
         """关闭客户端"""
         self._client.close()
+        if self._os_client is not None:
+            self._os_client.close()
+            self._os_client = None
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -346,6 +508,32 @@ class WazuhAuthError(WazuhClientError):
       1. 验证 Wazuh API 上的 wazuh 用户密码是否变更
       2. 如果走了 DB：last_test_at 与 last_test_ok 状态
       3. JWT 过期且重试仍 401 → 可能 wazuh 服务本身被重置过
+    """
+
+
+class WazuhNotFoundError(WazuhClientError):
+    """请求的对象不存在（如 agent_id 在 Wazuh 上不存在）。
+
+    Wazuh 5.0 起 GET /agents?agents_list=<id> 对不存在的 id 返回 HTTP 200 +
+    空 affected_items，错误只在 failed_items 里——本异常把这种情况显式化，
+    对应 4.x 的 GET /agents/{id} 404。
+
+    修复路径：用 GET /agents 核对 id；资产表 soc_assets.wazuh_agent_id 是否陈旧。
+    """
+
+
+class WazuhEndpointRemovedError(WazuhClientError):
+    """调用的方法依赖的 manager API 端点在 Wazuh 5.0 已被移除。
+
+    不是配置/网络问题，重试无用。按异常消息里的提示改用替代数据源。
+    """
+
+
+class WazuhIndexerForbiddenError(WazuhClientError):
+    """索引器（OpenSearch）返回 403：账号缺少目标索引的读权限。
+
+    修复路径：用 securityadmin 给索引器账号的角色加上对应索引模式的
+    read 权限（Wazuh 5.0 的 inventory / sca / fim 索引需单独授权）。
     """
 
 

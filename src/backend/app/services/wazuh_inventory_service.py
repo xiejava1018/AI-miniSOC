@@ -6,11 +6,19 @@ Wazuh Inventory（应用清单/端口）OpenSearch 直查服务（M3/M4，2026-0
 - 数据源：OpenSearch `wazuh-states-inventory-packages-*` / `wazuh-states-inventory-ports-*`
   （states 索引为状态快照语义，_id={agent_id}_{指纹}，无时间戳、无历史堆积）
 - 单索引含全部 agent 文档（POC-4a：20 个 agent 混在 pve-ubuntu01 单索引），
-  查询用通配 + {"term":{"agent.id": agent_id}} 过滤
+  查询用通配 + 按 agent 过滤（字段路径见下方 Wazuh 5.0 说明）
 - agent 内同包多文档为 deb+pypi 双安装方式的合法情况（0.7%，无需去重，带 type 列区分）
 - 深翻页：单 agent 最大 ~3320 条 < max_result_window 10000（POC-3），limit 上限防御即可
 - packages 字段：{name, version, size, type, path}（POC-1/P5）
 - ports 字段：{source.port, network.transport, interface.state, process.name, process.pid}（POC-7）
+
+Wazuh 5.0 适配（2026-12-27，实测 .40）：
+- 索引名未变，**数据字段也未变**（source.port / network.transport / interface.state /
+  package.* / process.* 与 4.x 一致）
+- 但 agent 字段从 ``agent.id`` 搬到了 ``wazuh.agent.id``（实测 agent.id 在全部
+  states 索引里 0 条命中）。不修的话这里的查询永远返回空——权限、网络、索引名
+  看着都对，只是静默查不到数据
+- 索引名与 agent 字段路径统一取自 ``app.services.opensearch.wazuh_schema``
 
 复用 opensearch_scap_sync.py 的内联 httpx.Client 范式（项目中无独立 opensearch_client 模块）。
 摘要卡 applications 计数：_count + 5 分钟内存缓存（避免详情页每次都打远端）。
@@ -23,11 +31,16 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from app.core.config import settings
+from app.services.opensearch.wazuh_schema import INVENTORY_INDEX, V5_INVENTORY_SCHEMA
+from app.services.wazuh_client import _ecs_value
 
 logger = logging.getLogger(__name__)
 
-PACKAGES_INDEX = "wazuh-states-inventory-packages-*"
-PORTS_INDEX = "wazuh-states-inventory-ports-*"
+# 索引通配符与 agent 字段路径的唯一定义在 wazuh_schema（Wazuh 5.0 适配）
+PACKAGES_INDEX = INVENTORY_INDEX["packages"]
+PORTS_INDEX = INVENTORY_INDEX["ports"]
+#: states 索引里 agent 的 id 字段（5.0：wazuh.agent.id；4.x：agent.id）
+AGENT_ID = V5_INVENTORY_SCHEMA.agent_id
 
 # POC-3：深翻页防御（单 agent 实测最大 3320 < 10000，此处仅防御性上限）
 MAX_LIMIT = 500
@@ -77,7 +90,7 @@ class WazuhInventoryService:
             {"items": [{name, version, type, size, path}], "total": int}
         """
         limit = min(max(limit, 1), MAX_LIMIT)
-        must: List[dict] = [{"term": {"agent.id": agent_id}}]
+        must: List[dict] = [{"term": {AGENT_ID: agent_id}}]
         if search:
             must.append({"wildcard": {"package.name": {"value": f"*{search.lower()}*"}}})
 
@@ -117,7 +130,7 @@ class WazuhInventoryService:
 
         resp = self._os.post(
             f"/{PACKAGES_INDEX}/_count",
-            json={"query": {"term": {"agent.id": agent_id}}},
+            json={"query": {"term": {AGENT_ID: agent_id}}},
         )
         resp.raise_for_status()
         count = resp.json().get("count", 0)
@@ -140,7 +153,7 @@ class WazuhInventoryService:
             "query": {
                 "bool": {
                     "must": [
-                        {"term": {"agent.id": agent_id}},
+                        {"term": {AGENT_ID: agent_id}},
                         {"term": {"interface.state": "listening"}},
                     ]
                 }
@@ -162,7 +175,9 @@ class WazuhInventoryService:
                 "port": src.get("source", {}).get("port"),
                 "protocol": src.get("network", {}).get("transport"),
                 "state": src.get("interface", {}).get("state"),
-                "local_ip": src.get("source", {}).get("ip"),
+                # 5.0 的 source.ip 是数组（如 ["0.0.0.0"]）；4.x 是字符串，
+                # 下游 asset_summary 按字符串拼 key，这里压成标量
+                "local_ip": _ecs_value(src.get("source", {}).get("ip")),
                 "process": src.get("process", {}).get("name"),
                 "pid": src.get("process", {}).get("pid"),
             })

@@ -140,9 +140,9 @@ POST wazuh-states-vulnerabilities-*  exists agent.id → 0 ；wazuh.agent.id →
 
 1. **数字 14 归哪一档**：现网无数据，当前按 critical 处理。
 2. **身份管道是否要限流**：是否只保留成功登录 + 聚合失败次数，或缩短 `LOOKBACK_DAYS`，避免 `soc_identity_events` 以每日约 5 万行的速度增长。
-3. **inventory 索引**：`wazuh-states-inventory-packages-*` / `-ports-*`（`wazuh_inventory_service.py`，资产详情的应用清单/端口 Tab）**本次未改**。只读账号对这些索引无权限（403），无法确认 agent 字段是否同样搬到了 `wazuh.agent.*`。5.0 的 states 系列索引布局一致，**很可能同样需要把 `agent.id` 换成 `wazuh.agent.id`**，建议用有权限的账号确认后一并修。
+3. ~~**inventory 索引**：本次未改~~ → **已修复（2026-12-27）**。实测确认全部 7 个 states 索引的 agent 字段都搬到了 `wazuh.agent.id`（旧 `agent.id` 0 条）；索引器账号已加读权限，`WazuhInventoryService` 与 `asset_component_sync` 已适配。详见 §10。
 4. **Grafana 看板** `configs/grafana/dashboards/ai-minisoc-wazuh-alerts.json` 未改，仍指向 4.x 索引/字段。
-5. **manager API**：已 grep `services/wazuh-api-proxy/`、`src/collectors/wazuh/`、`app/services/wazuh_client.py`，**没有**用到已移除的 `/agents/{id}/daemons/stats`；用到的 `/security/user/authenticate`、`/agents`、`/syscollector/*`、`/syscheck/*` 路径未变，本次未动（未对 5.0 的 manager API 做实测）。
+5. ~~manager API 路径未变~~ → **已被实测推翻，见 §10**：5.0 移除了 `/agents/{id}`、`/syscollector/{id}/*`、`/syscheck/{id}`、`/sca/{id}`、`/alerts/alerts`（管理员账号实测 404）。`/agents`、`/security/user/authenticate` 仍存在。**SCA 同步尚未重建**（见 §10.4）。
 
 ## 9. 相关文件
 
@@ -156,4 +156,60 @@ POST wazuh-states-vulnerabilities-*  exists agent.id → 0 ；wazuh.agent.id →
 | `app/services/opensearch_scap_sync.py` | 索引名与 `_source` 字段取自映射层 |
 | `app/services/entity_resolver.py`、`app/services/graph/builders.py` | 去掉写死的 `/wazuh-alerts-*/_search` 与 `agent.*` 路径 |
 | `app/api/alerts.py` | 列表/详情增加 `source` 参数（历史回查） |
+| `app/services/wazuh_client.py` | `get_agent_info` 改用 `/agents?agents_list=`；进程/端口/硬件改查索引器；已移除端点的方法明确抛错（见 §10） |
+| `app/services/wazuh_inventory_service.py` | agent 过滤字段 `agent.id` → `wazuh.agent.id`；ip 数组压成标量 |
 | `app/core/config.py`、`.env.example` | 新增 `WAZUH_ALERT_INDEX` |
+
+## 10. manager API 端点移除后的适配（2026-12-27）
+
+### 10.1 哪些端点没了
+
+用**管理员账号**在 .40 上实测（排除 RBAC 因素）：
+
+| 端点 | 5.0 | 调用方 | 处理 |
+|---|---|---|---|
+| `GET /agents?agents_list=<id>` | ✅ 200 | `get_agent_info`（资产同步、agent 同步、漏洞 API） | 改用此形式 |
+| `GET /agents/{id}` | ❌ 404 | 同上 | 已改 |
+| `GET /syscollector/{id}/processes` | ❌ 404 | 端点行为图 `EndpointProcessBuilder` | 改查 `wazuh-states-inventory-processes-*` |
+| `GET /syscollector/{id}/ports` | ❌ 404 | 无调用方 | 改查 `wazuh-states-inventory-ports-*` |
+| `GET /syscollector/{id}/hardware` | ❌ 404 | 无调用方 | 改查 `hardware` + `system` 两个索引 |
+| `GET /syscheck/{id}` | ❌ 404 | 无调用方 | 抛 `WazuhEndpointRemovedError` |
+| `GET /alerts/alerts`、`/agents/{id}/alerts/summary` | ❌ 404 | **无调用方**（告警调用方都用 `AlertQueryService`） | 抛 `WazuhEndpointRemovedError` |
+| `GET /sca/{id}`、`/sca/{id}/checks/{pid}` | ❌ 404 | SCA 同步 v1/v2 | **未重建**，见 §10.4 |
+
+### 10.2 一个必须知道的陷阱：agent 不存在时返回 200
+
+`GET /agents?agents_list=999` 对不存在的 id 返回 **HTTP 200 + 空 `affected_items`**，错误只在 `failed_items` 里（`code 1701 "Agent does not exist"`）。
+
+如果实现成「取 `affected_items[0]`，取不到就返回 `{}`」，调用方（`sync_single_agent` / `sync_single_asset`）会把空对象一路传到资产转换——**不报错，但什么也没同步**。所以 `get_agent_info` 在这种情况下抛 `WazuhNotFoundError`，对应 4.x 的 404 行为。
+
+### 10.3 states 索引的结构（实测）
+
+所有 states 索引：agent 在 `wazuh.agent.id/name`；**没有 `@timestamp`**，快照时间在 `state.modified_at`。
+
+| 索引 | 关键字段 | 单 agent 最大文档数 |
+|---|---|---|
+| `inventory-packages` | `package.{name,version,architecture,description,vendor,size,path,type}` | 3322 |
+| `inventory-ports` | `source.ip/port`、`destination.ip/port`、`network.transport`、`interface.state`、`process.name/pid` | 321 |
+| `inventory-processes` | `process.{name,pid,parent.pid,command_line,state,start}` | 606 |
+| `inventory-hardware` / `-system` | `host.cpu.*`、`host.memory.*` / `host.hostname`、`host.architecture`、`host.os.*` | 1 |
+| `sca` | **每条是一个 check**：`check.{id,description,result}` + `policy.{id,name}` | 279 |
+| `fim` | `file.{path,owner,group,size,permissions,mtime,hash.*}` | 7777 |
+
+**三个只有真实数据才暴露的细节：**
+
+1. **ip 字段是数组**：`source.ip = ["0.0.0.0"]`，而 4.x 的 API 返回字符串。下游（资产摘要拼 key、前端展示）都按字符串用，直接透传会显示成 `["0.0.0.0"]`。代码里用 `_ecs_value()` 压成标量。
+2. **`interface.state` 不只有 `listening`**：还有 `established` / `close_wait` / `time_wait`（外联状态）。`get_ports` 必须过滤 `listening`，否则会把外联连接当成监听端口。
+3. **processes 索引没有任何用户字段**（`euser` / `ruser` / `user.name` / `owner` 实测全 0 条）。端点行为图里进程节点的 `eusers` 属性在 5.0 上恒为空列表；「主机→进程」边和 `pid_count` 不受影响。这是索引数据的真实限制。
+
+### 10.4 尚未完成：SCA 同步
+
+5.0 的 SCA 索引是**扁平的 check 列表**（`check.result` = `Passed` / `Failed` / `Not applicable`，首字母大写），而 4.x 的 `/sca/{id}` 返回的是**按 policy 汇总**。重建 `wazuh_sca_sync.py` / `wazuh_sca_sync_v2.py` 需要自己按 policy 做聚合，且涉及 4 个 API 入口，工作量约等于其余所有方法之和。
+
+当前状态：两个同步入口会明确记录「5.0 不可用」的日志后抛错（不静默）。SCA 数据在 5.0 上从未成功同步过，不存在回归风险。
+
+### 10.5 索引器账号的权限
+
+`aisoc-reader` 的权限由索引器安全索引里的 `aisoc_reader` 角色定义（**不在** `/etc/wazuh-indexer/wazuh-indexer-security/*.yml` 里，用 `securityadmin -backup` 才能导出）。2026-12-27 已给它追加 inventory / sca / fim 索引的读权限（只 `read` + `search`，写操作实测 403）。
+
+要再调整，用 `securityadmin.sh -f <roles.yml> -t roles` **只上传 roles 一种类型**，并走 REST 端口 **9200**（不是 transport 9300），且不要传 `-keypass`（admin-key.pem 未加密）。改动前的备份在 `.40:/root/security-backup-20261227-073000/`。
