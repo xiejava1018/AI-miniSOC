@@ -181,6 +181,7 @@ sudo systemctl status actions.runner.*
 | 资产扫描（scanner） | `api/scan_agents.py` + `api/scan_human_agents.py` + `api/scan_tasks.py` |
 | 资产知识图谱 | `services/graph/` + `api/graph.py`（**builder 跑在线程里**，见 §4 教训） |
 | 告警查询 | `services/alert_query.py`（**唯一权威 level 计数**——别自己数） |
+| **Wazuh 索引名/字段路径** | `services/opensearch/wazuh_schema.py`（**唯一允许写死索引名的地方**；.40 已是 Wazuh 5.0，`wazuh.rule.level` 是档位字符串，详见 `docs/installation/wazuh-5-migration.md`） |
 | 风险评分 F1.1 | `services/asset_risk.py` |
 | 资产稽核 F1.3 | `services/asset_reconciliation.py` + `api/asset_reconciliation.py` |
 | 资产概览 | `services/asset_overview.py` |

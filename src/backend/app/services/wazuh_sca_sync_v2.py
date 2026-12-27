@@ -124,6 +124,17 @@ class WazuhSCASyncServiceV2:
                 return stats
 
             # 获取SCA策略列表
+            # ⚠️ Wazuh 5.0（2026-12-27 实测）：manager API 的 /sca/{agent_id} 与
+            # /sca/{agent_id}/checks/{policy_id} 已被移除（管理员账号 404），下面的
+            # 调用必然抛错。SCA 数据现在只在索引器 wazuh-states-sca-*，且结构不同
+            # （每条文档是一个 check：check.result = Passed|Failed|Not applicable +
+            # policy.{id,name}，不再有按 policy 的汇总），需要重建本同步的逻辑——
+            # 待单独处理。这里只保证失败原因在日志里是明确的，不被误判成网络/凭据问题。
+            logger.error(
+                "SCA 同步在 Wazuh 5.0 上不可用：/sca/{agent_id} 端点已移除，"
+                "需改为查询索引器 wazuh-states-sca-*（字段见 wazuh_schema.V5_SCA_SCHEMA）。agent=%s",
+                agent_id,
+            )
             policies_data = get_wazuh_client(db=db)._request(
                 "GET",
                 f"/sca/{agent_id}",

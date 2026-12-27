@@ -3,11 +3,20 @@ OpenSearch 统一字段映射层（P2-T1）
 
 背景（v2 方案 §D）：
 - `wazuh-states-vulnerabilities-*` 使用 ECS **顶层**结构：`vulnerability.id`、`vulnerability.severity`...
-- `wazuh-alerts-4.x-*` 漏洞告警使用 `data.vulnerability.*` 嵌套结构
+- Wazuh 4.x 的 `wazuh-alerts-4.x-*` 漏洞告警使用 `data.vulnerability.*` 嵌套结构
 - 两源均为真实结构但路径不同，混用易静默取空值
 
+Wazuh 5.0 适配（2026-12-23，实测 192.168.0.40）：
+- **states 索引结构也变了**：`vulnerability.*` 仍在顶层，但 agent 字段从 `agent.*`
+  搬到 `wazuh.agent.*`（`agent.id` / `agent.name` 实测 0 条命中）。
+- **`data.vulnerability.*` 已下线**：5.0 的漏洞告警在 `wazuh-findings-v5-*`
+  （`event.category=vulnerability`），同样是顶层 `vulnerability.*` + `wazuh.agent.*`，
+  没有 `vulnerability.detected_at`，检出时间退回 `@timestamp`。
+- 索引名与 agent 字段路径的唯一定义在 `app.services.opensearch.wazuh_schema`，
+  本层只补漏洞特有的 `vulnerability.*` / `package.*` 路径。
+
 本模块：抽离**统一逻辑字段**到两源物理路径的映射与取数函数，
-所有 OS 查询/解析只走本层，禁止 `data.vulnerability.*` 与顶层混写。
+所有 OS 查询/解析只走本层，禁止在各处散写物理路径。
 
 用法：
     from app.services.opensearch.os_field_map import extract_vuln_fields, OSFieldProbe
@@ -17,6 +26,8 @@ OpenSearch 统一字段映射层（P2-T1）
 """
 import logging
 from dataclasses import dataclass
+
+from app.services.opensearch.wazuh_schema import V4_SCHEMA, V5_SCHEMA, VULN_SCHEMA
 from typing import Optional, Tuple, Any
 
 logger = logging.getLogger(__name__)
@@ -25,6 +36,10 @@ logger = logging.getLogger(__name__)
 # ─────────────────────────────────────────────────────────────────
 # 源类型与字段路径定义
 # ─────────────────────────────────────────────────────────────────
+
+# 5.0 states 索引的 agent 字段路径（漏洞索引里 agent 在 wazuh.agent.* 下）
+_AGENT_ID_V5 = VULN_SCHEMA.agent_id      # wazuh.agent.id
+_AGENT_NAME_V5 = VULN_SCHEMA.agent_name  # wazuh.agent.name
 
 # 两源的字段路径（实测 ECS 结构）
 PATHS_STATES = {
@@ -36,8 +51,8 @@ PATHS_STATES = {
     "published_at": "vulnerability.published_at",
     "detected_at": "vulnerability.detected_at",
     "classification": "vulnerability.classification",
-    "agent_id": "agent.id",
-    "agent_name": "agent.name",
+    "agent_id": _AGENT_ID_V5,
+    "agent_name": _AGENT_NAME_V5,
     "package_name": "package.name",
     "package_version": "package.version",
     "package_architecture": "package.architecture",
@@ -45,18 +60,25 @@ PATHS_STATES = {
     "under_evaluation": "vulnerability.under_evaluation",
 }
 
-# alerts 索引路径（data.vulnerability.*）
+# alerts 源路径：Wazuh 5.0 findings 里的漏洞告警（event.category=vulnerability）。
+# 与 states 的差异只有检出时间：findings 没有 vulnerability.detected_at，用 @timestamp。
 PATHS_ALERTS = {
+    **PATHS_STATES,
+    "detected_at": V5_SCHEMA.timestamp,  # @timestamp
+}
+
+#: 仅供历史对照/回归测试：4.x alerts 的 data.vulnerability.* 嵌套结构（现网已无数据）
+PATHS_ALERTS_V4 = {
     "cve_id": "data.vulnerability.id",
     "description": "data.vulnerability.description",
     "severity": "data.vulnerability.severity",
     "score": "data.vulnerability.score",
     "reference": "data.vulnerability.reference",
     "published_at": "data.vulnerability.published_at",
-    "detected_at": "@timestamp",  # alerts 用 @timestamp
+    "detected_at": V4_SCHEMA.timestamp,
     "classification": "data.vulnerability.classification",
-    "agent_id": "agent.id",
-    "agent_name": "agent.name",
+    "agent_id": V4_SCHEMA.agent_id,
+    "agent_name": V4_SCHEMA.agent_name,
     "package_name": "data.package.name",
     "package_version": "data.package.version",
     "package_architecture": "data.package.architecture",
@@ -67,6 +89,13 @@ PATHS_ALERTS = {
 PATHS_BY_SOURCE = {
     "states": PATHS_STATES,
     "alerts": PATHS_ALERTS,
+    "alerts_v4": PATHS_ALERTS_V4,
+}
+
+#: 各源的索引通配符（定义见 wazuh_schema）
+INDEX_BY_SOURCE = {
+    "states": VULN_SCHEMA.index_pattern,
+    "alerts": V5_SCHEMA.index_pattern,
 }
 
 

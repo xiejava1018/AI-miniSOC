@@ -148,7 +148,9 @@ async def query_alerts(
     """
     查询 Wazuh 告警
 
-    通过 AlertQueryService 查询 OpenSearch 中的 wazuh-alerts 索引。
+    通过 AlertQueryService 查询 OpenSearch 中的 Wazuh 告警索引（5.0 为
+    wazuh-findings-v5-*，索引/字段路径见 wazuh_schema；item 的 rule.level 是
+    4.x 等价数字，故下方 level_min/level_max 的数字比较对两代都成立）。
     POC 阶段: 外部服务不可用时返回空数据，不抛出异常。
     """
     try:

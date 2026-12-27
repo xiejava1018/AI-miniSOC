@@ -74,25 +74,64 @@ class TestNetworkConnectionBuilder:
 
 
 class TestWazuhClientExtension:
-    def test_get_processes_parses_snake_case(self):
-        """get_processes 解析 affected_items（实测 Wazuh 4.x 为 snake_case）。"""
+    """WazuhClient 的进程/端口方法。
+
+    Wazuh 5.0（2026-12-27）：manager API 的 /syscollector/{id}/* 已移除（实测 404），
+    改查索引器 wazuh-states-inventory-*，agent 字段是 wazuh.agent.id。
+    原先这两个用例断言的 ``/syscollector/001/processes`` / ``/ports`` 端点已不存在。
+    """
+
+    @staticmethod
+    def _client(monkeypatch, os_impl):
         from app.services.wazuh_client import WazuhClient
+
         wc = WazuhClient.__new__(WazuhClient)
         wc.__dict__["use_mock_data"] = False
+        wc.__dict__["_os_client"] = None
+        calls = []
 
-        def fake_req(method, path, params=None):
-            assert path == "/syscollector/001/processes"
-            return {"data": {"affected_items": [{"name": "sshd"}]}}
+        def fake_os(index, body):
+            calls.append((index, body))
+            return os_impl(index, body)
+
+        def fake_req(method, path, params=None, **kw):
+            raise AssertionError("不应再调用 manager API: %s %s" % (method, path))
+
+        wc._os_search = fake_os
         wc._request = fake_req
-        assert wc.get_processes("001") == [{"name": "sshd"}]
+        wc._calls = calls
+        return wc
 
-    def test_get_ports(self):
-        from app.services.wazuh_client import WazuhClient
-        wc = WazuhClient.__new__(WazuhClient)
-        wc.__dict__["use_mock_data"] = False
+    def test_get_processes_queries_indexer(self, monkeypatch):
+        """进程数据来自索引器；返回项保留 4.x 键名，euser 在 5.0 上为 None。"""
+        def os_impl(index, body):
+            assert index == "wazuh-states-inventory-processes-*"
+            assert body["query"] == {"term": {"wazuh.agent.id": "001"}}
+            return {"hits": {"hits": [{"_source": {"process": {"name": "sshd", "pid": 42, "parent": {"pid": 1}}}}]}}
 
-        def fake_req(method, path, params=None):
-            assert path == "/syscollector/001/ports"
-            return {"data": {"affected_items": [{"local": {"port": 22}}]}}
-        wc._request = fake_req
-        assert wc.get_ports("001") == [{"local": {"port": 22}}]
+        wc = self._client(monkeypatch, os_impl)
+        out = wc.get_processes("001")
+        assert out[0]["name"] == "sshd" and out[0]["pid"] == 42 and out[0]["ppid"] == 1
+        # 索引器没有有效用户字段：euser 恒为 None（调用方用 `p.get("euser") or ""`）
+        assert out[0]["euser"] is None
+
+    def test_get_ports_queries_indexer(self, monkeypatch):
+        def os_impl(index, body):
+            assert index == "wazuh-states-inventory-ports-*"
+            # 只取 listening（索引里还有 established / close_wait 等外联状态）
+            assert body["query"] == {"bool": {"filter": [
+                {"term": {"wazuh.agent.id": "001"}},
+                {"term": {"interface.state": "listening"}},
+            ]}}
+            return {"hits": {"hits": [{"_source": {
+                "source": {"ip": ["0.0.0.0"], "port": 22}, "destination": {"ip": ["0.0.0.0"], "port": 0},
+                "network": {"transport": "tcp"}, "interface": {"state": "listening"},
+                "process": {"name": "sshd", "pid": 42},
+            }}]}}
+
+        wc = self._client(monkeypatch, os_impl)
+        out = wc.get_ports("001")
+        # 实测 ip 是数组 ["0.0.0.0"]，返回值压成 4.x 的标量形状
+        assert out == [{"local_ip": "0.0.0.0", "local_port": 22, "remote_ip": "0.0.0.0", "remote_port": 0,
+                        "protocol": "tcp", "state": "listening", "proc_name": "sshd", "pid": 42}]
+        assert not isinstance(out[0]["local_ip"], list)

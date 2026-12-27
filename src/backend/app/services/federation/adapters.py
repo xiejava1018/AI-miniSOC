@@ -23,6 +23,7 @@ from app.models.behavior_profile import BehaviorProfile
 from app.models.identity import IdentityEvent
 from app.services.alert_query import AlertQueryService
 from app.services.browsing_detection.loki_client import LokiClient
+from app.services.opensearch.wazuh_schema import ALERT_SCHEMA
 
 from .schemas import AssetAnchor, EventRecord, EventType, SourceKey
 
@@ -181,7 +182,7 @@ class OSAdapter:
                             severity=item.get("level"),
                             summary=str(item.get("description") or item.get("rule", {}).get("description") or "Wazuh alert")[:200],
                             payload=item,
-                            raw_ref=f"wazuh-alerts:{item.get('_id')}",
+                            raw_ref=f"{ALERT_SCHEMA.index_pattern.rstrip('*')}:{item.get('_id')}",
                         )
                     )
             return events

@@ -74,3 +74,59 @@ class TestCallersAligned:
         assert svc._heuristic_verdict({"level_max": 13, "count": 1})["suggest_incident"] is True
         assert svc._heuristic_verdict({"level_max": 10, "count": 1})["suggest_incident"] is True
         assert svc._heuristic_verdict({"level_max": 8, "count": 1})["suggest_incident"] is False
+
+
+# ──────────────── Wazuh 5.0：数字 ↔ 档位字符串 ────────────────
+# 换算区间来自 .40 legacy 索引 wazuh.rule.level × legacy.alert.rule.level 配对聚合（2026-12-23）
+
+@pytest.mark.unit
+class TestTierStringConversion:
+    @pytest.mark.parametrize("num,tier", [
+        (0, "informational"), (3, "informational"),
+        (4, "low"), (6, "low"),
+        (7, "medium"), (9, "medium"),
+        (10, "high"), (13, "high"),
+        (14, "critical"), (15, "critical"),
+    ])
+    def test_numeric_to_tier(self, num, tier):
+        from app.core.alert_levels import numeric_level_to_string
+        assert numeric_level_to_string(num) == tier
+
+    def test_numeric_to_tier_invalid(self):
+        from app.core.alert_levels import numeric_level_to_string
+        assert numeric_level_to_string(None) is None
+        assert numeric_level_to_string("abc") is None
+        assert numeric_level_to_string(16) is None
+
+    @pytest.mark.parametrize("tier,want", [
+        (0, ("informational", "low", "medium", "high", "critical")),
+        (4, ("low", "medium", "high", "critical")),
+        (7, ("medium", "high", "critical")),
+        (10, ("high", "critical")),
+        (12, ("high", "critical")),   # 12/13 落在 high 档：取超集，不能漏
+        (13, ("high", "critical")),
+        (15, ("critical",)),
+    ])
+    def test_levels_for_min_numeric_is_superset(self, tier, want):
+        from app.core.alert_levels import levels_for_min_numeric
+        assert levels_for_min_numeric(tier) == want
+
+    def test_level_to_severity_accepts_tier_string(self):
+        assert level_to_severity("critical") == "critical"
+        assert level_to_severity("High") == "high"
+        assert level_to_severity("medium") == "medium"
+        assert level_to_severity("low") == "low"
+        assert level_to_severity("informational") == "low"
+        assert level_to_severity("nonsense") == "low"
+
+    def test_severity_consistent_across_representations(self):
+        """同一告警用数字或档位表示，severity 结论必须一致。"""
+        from app.core.alert_levels import LEVEL_STRING_MIN_NUMERIC, level_to_severity
+        for tier in ("low", "medium", "high", "critical"):
+            assert level_to_severity(LEVEL_STRING_MIN_NUMERIC[tier]) == tier
+
+    def test_level_rank_orders_tiers(self):
+        from app.core.alert_levels import level_rank
+        assert [level_rank(t) for t in ("informational", "low", "medium", "high", "critical")] \
+            == [-1, 0, 1, 2, 3]
+        assert level_rank(12) == 2 and level_rank(13) == 3

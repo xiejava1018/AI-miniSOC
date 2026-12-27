@@ -10,7 +10,9 @@ AI 安全报告生成器（PRD P3 / F2.2）
 数据来源：
   - PostgreSQL: soc_assets（在线率/风险分布/Top5）、soc_asset_reconciliations（对账差异数）、
                soc_source_health（源健康）
-  - OpenSearch : wazuh-alerts-4.x-* （走 AlertQueryService.get_alerts(level, time range)）
+  - OpenSearch : wazuh-findings-v5-*（Wazuh 5.0；4.x 历史在 wazuh-legacy-4x-alerts-*）
+                 （走 AlertQueryService.get_alerts(level, time range)；item 的 rule.level 是
+                 4.x 等价数字，下方数字阈值对两代都成立）
 
 触发类型：
   - weekly / monthly : 固定过去 N 天窗口

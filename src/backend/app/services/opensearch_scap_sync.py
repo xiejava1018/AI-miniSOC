@@ -17,7 +17,9 @@ data.vulnerability.* 结构不同，两者均为真实结构）：
   vulnerability.published_at→ published_date
   vulnerability.detected_at → AssetVulnerability.detected_at（文档检出时间，非同步时刻 §14.5-3）
   package.name/version/architecture → affected_packages
-  agent.id                  → Asset.wazuh_agent_id 关联键
+  wazuh.agent.id            → Asset.wazuh_agent_id 关联键
+                             （Wazuh 5.0：agent.* 搬到 wazuh.agent.*，实测 agent.id 0 条；
+                              路径定义在 os_field_map.PATHS_STATES / wazuh_schema）
 
 重新检出语义（§14.5-2）：
 - 关联存在且 status='fixed' → 复活为 open，刷新 detected_at，清空 fixed_at
@@ -41,14 +43,17 @@ from app.models.vulnerability import Vulnerability, AssetVulnerability
 from app.models.asset import Asset
 from app.schemas.vulnerability import SeverityEnum, ScannerEnum, VulnerabilityStatusEnum
 from app.services.opensearch.os_field_map import (
+    INDEX_BY_SOURCE,
     OSFieldProbe,
+    PATHS_STATES,
     extract_vuln_fields,
 )
 
 logger = logging.getLogger(__name__)
 
-# states 索引（当前累积状态）；wazuh-alerts-4.x-* 漏洞告警可作 P5 增补源
-VULN_INDEX = "wazuh-states-vulnerabilities-*"
+# states 索引（当前累积状态）；findings 里的漏洞告警（wazuh-findings-v5-*）可作 P5 增补源。
+# 索引名与字段路径统一取自 os_field_map / wazuh_schema，不在此写死。
+VULN_INDEX = INDEX_BY_SOURCE["states"]
 
 
 class OpenSearchSCAPSyncService:
@@ -115,9 +120,9 @@ class OpenSearchSCAPSyncService:
         (agent.id, vulnerability.id, package.name+version) 去重保留最新。
         过滤：无 CVE 编号 / severity='-'（无严重度）/ under_evaluation=True 的文档。
         """
-        must: List[dict] = [{"exists": {"field": "vulnerability.id"}}]
+        must: List[dict] = [{"exists": {"field": PATHS_STATES["cve_id"]}}]
         if agent_id:
-            must.append({"term": {"agent.id": agent_id}})
+            must.append({"term": {PATHS_STATES["agent_id"]: agent_id}})
 
         body = {
             "size": max(limit * 2, 200),  # 多拉一倍给去重留余量（单页 ≤ 10000）
@@ -131,13 +136,7 @@ class OpenSearchSCAPSyncService:
                 }
             },
             "sort": [{"vulnerability.detected_at": {"order": "desc", "unmapped_type": "date"}}],
-            "_source": [
-                "agent.id", "agent.name",
-                "vulnerability.id", "vulnerability.description", "vulnerability.severity",
-                "vulnerability.score", "vulnerability.reference", "vulnerability.published_at",
-                "vulnerability.detected_at", "vulnerability.classification",
-                "package.name", "package.version", "package.architecture", "package.condition",
-            ],
+            "_source": sorted(set(PATHS_STATES.values())),
         }
         body["size"] = min(body["size"], 10000)
 
